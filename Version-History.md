@@ -146,7 +146,8 @@ v0.13.1 逐行复审 + 模拟用户 10 轮，修 4 处（`spin` 越界读、`dem
 - 每个版本只需要在 `release-notes/` 下维护一个 `<标签名>.md`。当前仓库有 22 个说明文件（含 `v0.16.md`），**没有 `v0.4.md`**（v0.4 没有收到源码）。
 - [backfill-releases.yml](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/backfill-releases.yml) 负责补齐历史 Release：扫描所有 `v*` 标签（`sort -V` 排序），已有 Release 的跳过、缺说明文件的打 warning 跳过，**幂等**，可重复运行。早于 v0.6 的版本当时还没有自动 Release，需要它补一次。
 - [build-test.yml](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/build-test.yml) 是另一条线：每次推送 / PR 在干净的 Linux 上编译当前版本（`VERSION_DIR`，v0.16 起是 `versions/v0.16-usermode`），并用 QEMU 跑 `-M pc`、`-M q35`、128 MB、4GB、486 五种配置。
-- 浏览入口：[Releases](https://github.com/Holmes-2011/The-Develop-of-zeroOS/releases) 与 [Tags](https://github.com/Holmes-2011/The-Develop-of-zeroOS/tags)。
+- 浏览入口：[Releases](https://github.com/Holmes-2011/The-Develop-of-zeroOS/releases) 与 [Tags](https://github.com/Holmes-2011/The-Develop-of-zeroOS/tags)。当前共 **22 个标签 / 22 个 Release**（`v0.16` 已发布）。
+- `v0.16` 标签打在 `6634947`（用户态那一版）。标签之后 `main` 上还有两笔**不改变行为**的提交：`e61f19b`（文档口径）与 `e2715bb`（`version` 命令改用 `kernel_version_string()`、`tools.h` 注释）。它们会随下一次发布（v0.17）进入归档；`v0.16` 的 Release 页面内容仍是打标签时的快照。
 
 ## 如何查看某一版
 
