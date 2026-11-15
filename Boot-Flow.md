@@ -1,6 +1,6 @@
 # 启动流程
 
-> 从 BIOS 把 512 字节加载到 0x7C00，到 C 函数 `kmain()` 接手：引导层的五个阶段、那个会让机器无限重启的缺陷、v0.9 搬到 1MB 与 v0.15 高半内核，以及 `KERNEL_SECTORS` 和镜像补零的关系。
+> 从 BIOS 把 512 字节加载到 0x7C00，到 C 函数 `kmain()` 接手：引导层的五个阶段、那个会让机器无限重启的缺陷、v0.9 搬到 1MB、v0.15 高半内核，以及 v0.16 把 GDT 扩到 6 项（ring 3 + TSS）；还有 `KERNEL_SECTORS` 和镜像补零的关系。
 
 ## 一、起点：BIOS 只给 512 字节
 
@@ -97,7 +97,7 @@ v0.9 之前，内核被夹在 `0x1000` 和引导扇区 `0x7C00` 之间，最多�
 - **多一步复制**：实模式只能访问 1MB 以内，BIOS 读盘也只能读到 1MB 以内。所以先把内核读到 `0x10000`，进保护模式之后再 `rep movsd` 到 `0x100000`。
 - **要 E820**：同一版加了内存地图，物理内存管理靠它知道哪些内存可用；`KERNEL_SECTORS` 从 40 提到 128。
 
-内核自己的 GDT 和 16KB 栈也在这时由 `entry.asm` 建立，不再依赖引导扇区那块内存。
+内核自己的 GDT 和 16KB 栈也在这时由 `entry.asm` 建立，不再依赖引导扇区那块内存。（v0.16 起 `gdt.c` 会在 `paging_init()` 之后把这张 3 项段表重建成 6 项，见第七节。）
 
 ## 六、v0.15：高半内核怎么进
 
@@ -130,9 +130,36 @@ SECTIONS
 
 第 3 步的临时页表只是过桥：`paging_init()` 之后会建完整的页表并换掉 `CR3`，那张恒等映射（0 ~ 4MB）随之消失。
 
-## 七、`KERNEL_SECTORS` 与镜像补零
+## 七、v0.16：GDT 扩到 6 项（ring 3 + TSS）
 
-`KERNEL_SECTORS` 是“引导层要读多少个扇区的内核”这个数，只维护一处：`Makefile` 里定义，用 `nasm -DKERNEL_SECTORS=...` 传给 `boot.asm`（`boot.asm` 里另有一个单独汇编时的默认值）。当前值是 **256 扇区 = 128KB**（v0.13：内核到了 57KB，64KB 不够了）。`boot.asm` 对它有上限检查：
+v0.15 之前段表一直够用：`boot.asm` 自带 3 项（空描述符 + ring 0 代码 / 数据），`entry.asm` 里还有一份 3 项的副本；内核只用 ring 0，两个段选择子 `0x08`（代码）/ `0x10`（数据）就够了。v0.16 要跑 ring 3 程序，段表得再加三项，于是搬进 C 文件 `gdt.c`，由 `gdt_init()` 在 `paging_init()` 之后重建：
+
+| # | 选择子 | 内容 | access / gran | 说明 |
+|---|---|---|---|---|
+| 0 | `0x00` | 空描述符 | `0x00` | CPU 要求第 0 项必须全零 |
+| 1 | `0x08` | ring 0 代码 | `0x9A` / `0xCF` | 4GB 平坦，和以前完全一样 |
+| 2 | `0x10` | ring 0 数据 | `0x92` / `0xCF` | 4GB 平坦，和以前完全一样 |
+| 3 | `0x18` | ring 3 代码 | `0xFA` / `0xCF` | `FA` = 存在 + DPL 3 + 代码 + 可读；用户态用 `0x1B`（带 RPL 3） |
+| 4 | `0x20` | ring 3 数据 | `0xF2` / `0xCF` | DPL 3；用户态用 `0x23` |
+| 5 | `0x28` | 32 位 TSS | `0x89` / 界限 103 | 存在 + DPL 0 + 类型 9（可用 32 位 TSS） |
+
+`0x08` / `0x10` 保持不变是有意的：IDT 里的门、`isr_common_stub` 里的 `mov ax, 0x10` 全都不用动。
+
+第 5 项是**任务状态段**（task state segment, TSS），32 位下它最重要的用途是**栈切换**：ring 3 的代码通过 `int 0x80` 或异常进入 ring 0 时，CPU 从 TSS 的 `ss0:esp0` 取内核栈，而不是继续用用户栈。`gdt_init()` 里：
+
+```c
+memset(&tss, 0, sizeof(tss));
+tss.ss0  = SEG_KDATA;      /* 0x10：切回 ring 0 用内核数据段 */
+tss.iomap = sizeof(tss);   /* 偏移 104 > 界限 103：没有 I/O 位图，ring 3 不能读写端口 */
+```
+
+`esp0` 在每次进用户态之前由 `tss_set_esp0()` 写进去，指向 `usermode.c` 里一块独立的 **8KB 系统调用栈**的栈顶。不能借主循环的栈：进用户态时 `shell_run()` → `usermode_run()` → `user_enter()` 的栈帧还在下面活着，在它顶上压 iret 现场会把它们覆盖掉。
+
+最后 `gdt_flush()`（在 `usermode_asm.asm` 里）执行 `lgdt` 并重装段寄存器，`gdt.c` 再用 `ltr` 把 TSS 装进任务寄存器（`ltr %%ax`，选择子 `0x28`）。启动日志的第 9 行 `user mode: ring 3 segments + TSS ready` 就是这一步的产物——它在 paging 之后、kernel heap 之前，是十五行日志里 v0.16 才有的那一行。
+
+## 八、`KERNEL_SECTORS` 与镜像补零
+
+`KERNEL_SECTORS` 是“引导层要读多少个扇区的内核”这个数，只维护一处：`Makefile` 里定义，用 `nasm -DKERNEL_SECTORS=...` 传给 `boot.asm`（`boot.asm` 里另有一个单独汇编时的默认值）。当前值是 **256 扇区 = 131,072 字节 = 128KB**（v0.13：内核到了 57KB，64KB 不够了）。v0.16 的内核真实代码 **71,340 字节**（Makefile 构建时打印“内核 N 字节 + 补齐 = 131072 字节”），128KB 还绰绰有余。`boot.asm` 对它有上限检查：
 
 ```asm
 %if KERNEL_SECTORS > 1150
@@ -145,28 +172,30 @@ SECTIONS
 - `Makefile` 把 `kernel.bin` 补零到 `KERNEL_SECTORS × 512` 字节（当前 128KB），末尾不够的用 `dd` 补零；
 - 再把 512 字节引导扇区 + `kernel.bin` 拼成 `build/os-image.bin`，并补到 `IMAGE_MIN_BYTES = 524288`（512KB）。
 
-补零到 512KB 不是为了引导层（它只读前 256 个扇区），而是为了兼容 AHCI/SATA 控制器：现代 QEMU 的 `-M q35` 和现代真机都走 AHCI，SeaBIOS 要按容量推算磁盘几何，盘太小会推算失败，于是认为“这不是一块可启动的盘”，连引导扇区都不载入——表现是静默黑屏，一个报错都没有。仓库实测阈值是 **≤ 256KB 失败、≥ 512KB 成功**，补零后 `pc` 成功 15/15、`q35` 成功 15/15。README 和 Makefile 注释里把未补零的内核描述为“21 KB 左右”，这是更早版本的说法；当前 `KERNEL_SECTORS=256` 会先把 `kernel.bin` 补到 128KB。
+补零到 512KB 不是为了引导层（它只读前 256 个扇区），而是为了兼容 AHCI/SATA 控制器：现代 QEMU 的 `-M q35` 和现代真机都走 AHCI，SeaBIOS 要按容量推算磁盘几何，盘太小会推算失败，于是认为“这不是一块可启动的盘”，连引导扇区都不载入——表现是静默黑屏，一个报错都没有。仓库实测阈值是 **≤ 256KB 失败、≥ 512KB 成功**，补零后 `pc` 成功 15/15、`q35` 成功 15/15。README 的兼容性一节已按实测修正为：镜像实际内容 **131,584 字节**（512 字节引导扇区 + 131,072 字节内核），再补零到 **524,288 字节**。
 
-另一点容易看混：README 的“兼容性”一节还留着“以后可以把 `boot.asm` 的读盘从 CHS 换成 LBA 扩展读”的旧建议，但按 `boot.asm` 源码，v0.9 起读盘已经是 LBA 扩展读（`AH=0x42`）；而且那一步单独做修不了 q35 的启动问题——引导扇区压根没被执行，里面写什么都没关系。
+另一点容易看混：README 的兼容性一节已经写明，`boot.asm` 从 v0.9 起读盘就是 **LBA 扩展读（`AH=0x42`）**，不再依赖柱面 / 磁头 / 扇区几何；同时说明补零解决的是“BIOS 肯不肯把这块盘当成可启动的盘”，LBA 解决的是“容量与几何寻址”，两件事互不替代——单改读盘方式修不了 q35 的启动问题，因为 AHCI 拒绝启动时引导扇区压根没被执行，里面写什么都没关系。
 
-## 八、汇编的取舍
+## 九、汇编的取舍
 
-README 的说法是“汇编部分加起来不到 300 行”。按 v0.15.1 源码统计（去掉注释与空行）：`boot.asm` 201 行、`entry.asm` 76 行，两者合计 277 行；再加上中断入口 `isr.asm`（99 行）和 XMM 测试 `simd_test.asm`（28 行）约 404 行。也就是说“不到 300 行”准确对应的是**引导层**（`boot.asm` + `entry.asm`），中断入口是后来加的。
+README 的说法是“汇编部分加起来不到 300 行”。按 v0.16 源码统计（去掉注释与空行）：`boot.asm` 201 行、`entry.asm` 76 行，两者合计 277 行；再加上中断入口 `isr.asm`（104 行）和 XMM 测试 `simd_test.asm`（28 行），以及 v0.16 用户态部分 `usermode_asm.asm`（45 行）、`userprog.asm`（118 行）、`userfault.asm`（11 行）、`userbin.asm`（8 行），合计约 591 行（README 写作“约 590 行”）。“不到 300 行”准确对应的是**引导层**（`boot.asm` + `entry.asm`），其余都是后来按需加的。
 
-不管按哪种口径，结论一致：汇编只做“把 CPU 从 16 位带到 32 位 + 接管中断”，C 内核里没有一行代码需要手写保护模式切换。内存管理、进程、文件系统这些功能都在 `kernel.c` 一侧用纯 C 写；这也是为什么引导层的代码量能一直压在几百行以内。
+结论一致：汇编只做 C 做不了的三件事——把 CPU 从 16 位带到 32 位、接管中断入口、ring 3 的进出（`usermode_asm.asm` 的 `user_enter` / `user_resume` / `gdt_flush`）。`userprog.asm` / `userfault.asm` 虽然是汇编，但那是被内核当数据嵌进去、在 ring 3 里跑的用户程序，不属于内核。内存管理、用户态分发、文件系统这些功能都在 `kernel.c` 一侧用纯 C 写；这也是为什么内核汇编的代码量能一直压在几百行以内。
 
 ## 参考来源
 
 - 仓库 README（原理、兼容性、缺陷记录、版本记录）：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/README.md
-- 当前引导扇区：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/boot.asm
-- 32 位入口：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/entry.asm
-- 链接脚本：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/link.ld
-- 构建脚本：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/Makefile
+- 当前引导扇区：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/boot.asm
+- 32 位入口：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/entry.asm
+- 链接脚本：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/link.ld
+- 构建脚本：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/Makefile
+- GDT / TSS（v0.16）：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/gdt.c
+- ring 3 进出（v0.16）：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/usermode_asm.asm
 - 2×2 对照实验：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.0.1-bootloader/TEST-RESULTS.md
 - v0.9 内存管理测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.9-memory/TEST-RESULTS.md
 - v0.15 高半内核测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15-highhalf/TEST-RESULTS.md
-- v0.15.1 测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/TEST-RESULTS.md
+- v0.16 测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/TEST-RESULTS.md
 
 ---
 
-**相关页面**：[架构总览](Architecture) · [中断与异常](Interrupts-and-Exceptions) · [内存管理](Memory-Management)
+**相关页面**：[架构总览](Architecture) · [中断与异常](Interrupts-and-Exceptions) · [内存管理](Memory-Management) · [用户态与系统调用](User-Mode-and-Syscalls)

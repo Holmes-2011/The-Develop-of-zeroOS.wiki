@@ -1,6 +1,6 @@
 # 版本历史
 
-> 从 v0.0.1 的三重故障引导层到 v0.15.1 的高半内核 + 关机，每一版都有源码目录、测试记录和原始串口日志可追溯。
+> 从 v0.0.1 的三重故障引导层到 v0.16 的 ring 3 用户态，每一版都有源码目录、测试记录和原始串口日志可追溯。
 
 ## 版本总表
 
@@ -30,6 +30,7 @@
 | `v0.14-bridge/` | 串口桥接协议内核侧 | **协议 35/35；pc 140 / q35 135 项；486 / 2MB / 4GB；5 组对照实验** |
 | `v0.15-highhalf/` | 高半内核：0 ~ 3GB 留给用户态 | **pc 140 / q35 135 项；486 / 2MB / 1GB / q35 4GB；`memtest` 26/26** |
 | `v0.15.1/` | 新增 `shutdown`：ACPI 关机 | **pc / q35 全绿（含 shutdown 阶段）；ACPI 真实断电** |
+| `v0.16-usermode/` | 用户态：ring 3 + TSS + `int 0x80` 系统调用 | **pc 151/151、q35 146/146、486 146/146、2MB 147/147；用户态 7 项断言；模拟用户 10 轮** |
 
 `experiments/` 是不属于版本线的独立实验（图形模式画圆环）。
 
@@ -57,6 +58,7 @@
 - **v0.14** — 桥接协议内核侧：串口接收（IRQ4，115200）、最小 JSON、hello / call / confirm / result / event / verdict；`bridge_test.py` 走 35 步协议。
 - **v0.15** — 高半内核：内核搬到 `0xC0100000`，物理内存映射到 `0xC0000000` 起（窗口 768MB），0 ~ 3GB 留给用户态。
 - **v0.15.1** — 新增 `shutdown`：写 ACPI PM1a_CNT 让宿主机断电（QEMU pc / q35 都能关），ACPI 不可用时退化成停机。
+- **v0.16** — 用户态：GDT 扩到 6 项 + TSS、`int 0x80` 六个系统调用、用户页 4MB/8MB 与指针校验；内嵌两个 ring 3 程序，`run` / `run fault` 启动，程序出错只杀自己。
 
 ## 里程碑叙事
 
@@ -134,12 +136,16 @@ v0.13.1 逐行复审 + 模拟用户 10 轮，修 4 处（`spin` 越界读、`dem
 
 新增 `shutdown` 命令：往 ACPI 的 PM1a 控制寄存器（`0x604`）写 SLP_EN，让宿主机自己断电。q35 用 16 位写 `0x3400`（S5：SLP_TYP=5 | SLP_EN），pc 的 PM1a_CNT 只认字节写，高低字节各写一次（= `0x2000`）；关不掉时退化成 `cli; hlt` 停机并打印 "ACPI power off not available"，不假装成功。`io.h` 新增 `outw`。
 
+### v0.16：用户态
+
+程序第一次和内核分开跑。GDT 从 `entry.asm` 里写死的 2 个段扩到 6 项（ring 3 代码 / 数据段 DPL=3 + 32 位 TSS，`esp0` 指向独立的 8KB 系统调用栈），IDT 里加上唯一一个 DPL=3 的门 `int 0x80`，六个调用：`exit` / `write` / `getkey` / `uptime` / `tool` / `sleep`。用户程序被复制到 4MB 起的用户页（`PAGE_USER`），栈在 8MB 顶，退出 / 被杀后页面全部还给物理页分配器；系统调用里的指针先查范围再逐页查 USER 位。ring 3 出任何异常只杀这个程序、回到 shell——v0.15.1 及以前是整机停机。内嵌了两个程序：`run` 跑演示（打印、uptime、拒绝内核地址、调 `tool get_uptime`、正常退出），`run fault` 故意读内核地址验证"只杀程序"。工具调用从此有了第三条入口，审计 `caller = "user"`，和 shell / agent 走同一个 `tools_invoke()`。详见 [用户态与系统调用](User-Mode-and-Syscalls)。
+
 ## Release 约定
 
 - 推送 `v*` 形式的标签会触发 [release.yml](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/release.yml)：从 `release-notes/<标签名>.md` 读说明文字，标题取文件第一行（去掉开头的 `# `），然后创建 Release；已存在则用 `gh release edit` 更新说明。
-- 每个版本只需要在 `release-notes/` 下维护一个 `<标签名>.md`。当前仓库有 21 个说明文件，**没有 `v0.4.md`**（v0.4 没有收到源码）。
+- 每个版本只需要在 `release-notes/` 下维护一个 `<标签名>.md`。当前仓库有 22 个说明文件（含 `v0.16.md`），**没有 `v0.4.md`**（v0.4 没有收到源码）。
 - [backfill-releases.yml](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/backfill-releases.yml) 负责补齐历史 Release：扫描所有 `v*` 标签（`sort -V` 排序），已有 Release 的跳过、缺说明文件的打 warning 跳过，**幂等**，可重复运行。早于 v0.6 的版本当时还没有自动 Release，需要它补一次。
-- [build-test.yml](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/build-test.yml) 是另一条线：每次推送 / PR 在干净的 Linux 上编译当前版本，并用 QEMU 跑 `-M pc`、`-M q35`、128 MB、4GB、486 五种配置。
+- [build-test.yml](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/build-test.yml) 是另一条线：每次推送 / PR 在干净的 Linux 上编译当前版本（`VERSION_DIR`，v0.16 起是 `versions/v0.16-usermode`），并用 QEMU 跑 `-M pc`、`-M q35`、128 MB、4GB、486 五种配置。
 - 浏览入口：[Releases](https://github.com/Holmes-2011/The-Develop-of-zeroOS/releases) 与 [Tags](https://github.com/Holmes-2011/The-Develop-of-zeroOS/tags)。
 
 ## 如何查看某一版
@@ -155,21 +161,22 @@ v0.13.1 逐行复审 + 模拟用户 10 轮，修 4 处（`spin` 越界读、`dem
 复现某一版：
 
 ```bash
-./versions/build-and-test.sh v0.3-idt
+./versions/build-and-test.sh v0.3-idt     # 早期版本（内核 ≤ 40 扇区、模块少）
+cd versions/v0.16-usermode && make && ./test-boot.sh   # v0.13 之后的版本
 ```
 
-这个脚本用版本目录里的源码（以及该版本实际拥有的文件）重新构建、启动 QEMU、抓串口日志；“测试结果”因此不只是文字描述，而是可以重跑的原始输出。
+`build-and-test.sh` 用版本目录里的源码（以及该版本实际拥有的文件）重新构建、启动 QEMU、抓串口日志；v0.13 之后模块数到 30+、内核预留 128 KB，该脚本跑不了，要用各版本目录里的 `test-boot.sh`（README 与 `versions/README.md` 均已注明）。
 
 ## 版本档案目录约定
 
 - 仓库根目录**只有 `README.md` 和 `LICENSE`**，所有源码都在 `versions/` 下。
-- 当前版本是 `versions/v0.15.1/`——要编译就进这个目录跑 `make`；其余目录是历史快照，用来追溯每一版改了什么、测过什么。
+- 当前版本是 `versions/v0.16-usermode/`——要编译就进这个目录跑 `make`；其余目录是历史快照，用来追溯每一版改了什么、测过什么。
 - 每个版本目录都有 `TEST-RESULTS.md`；v0.1 / v0.2 等早期版本只有 `kernel.c`，v0.3 / v0.5 保留了上游原始 zip。
 - 所有版本共用一套测试环境：macOS 26.6.2（Apple Silicon）、QEMU 10.0.2、默认 `-M pc`、兼容 `-M q35`、32 MB 内存、clang 21.0.0（`--target=i386-unknown-none`）+ NASM 3.02 + Zig 0.16.0 的 LLD。
 
 ## 版本号与诚实标注
 
-- 项目整体阶段仍是 README 开头写的 **V0.0.1（早期）**；引导层与内核已经推进到 **v0.15.1**。两者不矛盾：前者是项目阶段，后者是内核版本。
+- 项目整体阶段仍是 README 开头写的 **V0.0.1（早期）**；引导层与内核已经推进到 **v0.16**。两者不矛盾：前者是项目阶段，后者是内核版本。
 - `versions/README.md` 特别说明：上游 README 里的 v0.1 是"清屏 + 停机、无任何输出"，而 `v0.1-hello/` 里是**打印 Hello** 的更早草稿、版本号没有标注；`v0.0.1-bootloader/` 是 GitHub 仓库推送前的原始状态。
 - 没有被实测证实的也如实标注：17 号 `#AC` 的对齐检查（QEMU 未实现该功能，4 种 CPU 型号都触发不出，修正是依规范做的）；串口 `0x3F8` 的电气时序（只有真机 + 示波器能验）。所有"失败"结论都经过对照实验验证。
 

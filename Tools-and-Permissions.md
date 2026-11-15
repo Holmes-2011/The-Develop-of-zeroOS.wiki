@@ -1,6 +1,6 @@
 # 工具层与权限
 
-> Agent 对 zeroOS 能做的每一件事，都必须先登记成「工具」，再走同一个入口 `tools_invoke()`；能不能做，由内核里的一张权限表说了算。
+> Agent 对 zeroOS 能做的每一件事，都必须先登记成「工具」，再走同一个入口 `tools_invoke()`；能不能做，由内核里的一张权限表说了算。v0.16 起 ring 3 程序也走这条通道，只是审计里记的 `caller` 变成 `"user"`。
 
 ## 为什么需要工具层（v0.13）
 
@@ -8,7 +8,7 @@ zeroOS 从 v0.12 有了感知层（计数器、采样、事件日志），系统
 
 - 每个工具在登记表里有一条记录，带说明、参数和权限等级。
 - 所有调用都经过 `tools_invoke()`：它按等级和当前模式决定**直接执行 / 弹确认框 / 拒绝**，然后写审计日志。
-- 命令行的 `tool` 命令和以后 Agent 发来的调用走**同一条路**：同一个入口、同一套判定、同一本账。v0.14 起宿主机 Agent 通过串口发来的调用，`caller` 就是 `"agent"`。
+- 命令行的 `tool` 命令和以后 Agent 发来的调用走**同一条路**：同一个入口、同一套判定、同一本账。v0.14 起宿主机 Agent 通过串口发来的调用，`caller` 就是 `"agent"`；v0.16 起 ring 3 程序通过 `int 0x80` 的系统调用 5 进来，`caller` 是 `"user"`。
 
 [v0.13 的 Release 说明](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/release-notes/v0.13.md) 把这一版定位为："Agent 能对 zeroOS 做的每一件事，都必须先在这里登记成'工具'，并且只能通过这一层来做。"
 
@@ -36,7 +36,7 @@ struct agent_tool {
 };
 ```
 
-实际实现（`versions/v0.13-tools/tools.h`、当前 `versions/v0.15.1/tools.h`）把 `params_schema` 落成了人读的 `params` 文本，`handler` 叫 `run`：
+实际实现（`versions/v0.13-tools/tools.h`、当前 `versions/v0.16-usermode/tools.h`）把 `params_schema` 落成了人读的 `params` 文本，`handler` 叫 `run`：
 
 ```c
 struct tool {
@@ -71,7 +71,7 @@ struct tool {
 1. **Agent 永远不能比用户本人权限更大。** 用户自己做不了的事，Agent 也做不了。
 2. **确认界面由内核绘制**，Agent 只能"申请确认"，不能自己画一个"已同意"。
 
-第二条是防「提示词注入」（prompt injection）的关键：网页、文件里藏的恶意文字可以骗模型去调用工具，但骗不过一个只听物理键盘的确认框。
+第二条是防「提示词注入」（prompt injection）的关键：网页、文件里藏的恶意文字可以骗模型去调用工具，但骗不过一个只听物理键盘的确认框。v0.16 的 ring 3 程序受同一条约束：它只能"申请"确认，确认框由内核画、答案只在内核手里——详见下文「ring 3 调用工具的路径」。
 
 ## 确认框（confirmation box）
 
@@ -100,7 +100,7 @@ struct tool {
 |---|---|
 | `t_ms` | 开机以来的毫秒数（`audit` 显示成秒） |
 | `tool` | 登记表里的工具名；未知工具记 `"?"` |
-| `caller` | 谁在调：`"shell"` 或 `"agent"`（串口） |
+| `caller` | 谁在调：`"shell"`（命令行）、`"agent"`（串口）或 `"user"`（ring 3，v0.16） |
 | `level` | 这次调用的权限等级 |
 | `outcome` | `ok` / `failed` / `denied_by_policy` / `denied_by_user` / `timeout` / `unknown_tool` / `bad_args` |
 | `devmode` | 调用时是否在开发者模式 |
@@ -133,7 +133,7 @@ v0.13 首发登记 11 个工具（[v0.13 测试记录](https://github.com/Holmes
 - v0.13：`heap_leak` / `bad_free` / `demand_touch` / `spin <ms>`
 - v0.13.2 起增加 `stack_use <kb>`（最多 12KB，留 4KB 余量不真的溢出）
 
-后续版本：v0.13.2 新增 `stack_check`（栈大小、水位、哨兵），v0.14 新增 `get_intuition`（宿主机直觉模型最后一次判断），所以 v0.15.1 的登记表是 13 个工具。
+后续版本：v0.13.2 新增 `stack_check`（栈大小、水位、哨兵），v0.14 新增 `get_intuition`（宿主机直觉模型最后一次判断），所以 v0.15.1 的登记表是 13 个工具。**v0.16 仍是 13 个**——这一版加的是调用路径（ring 3 的系统调用 5），不是新工具。
 
 ## 复审修正
 
@@ -159,25 +159,59 @@ v0.13 发布后做了两轮"过筛子"：
 
 复核结果：v0.13.2 在 `-M pc` 32MB 上 104/104，模拟用户 10 轮（80 次确认框、60 次故障注入）0 异常、0 失败，审计 231 条与调用数一致。
 
-## 同一个入口
+## 三条路径，同一个入口
+
+| 调用方 | 入口 | 审计 `caller` |
+|---|---|---|
+| 人在命令行 | `tool <name> [args]` | `"shell"` |
+| 宿主机 Agent | COM1 串口协议 `call{"name","args"}`（v0.14） | `"agent"` |
+| ring 3 程序 | `int 0x80` 的系统调用 5（v0.16） | `"user"` |
+
+三条路径共用 `decide()` 的权限判定、`confirm_ask()` 的确认框和同一本审计日志；区别只有 `caller` 字段。这也是后续阶段 A 的基础：协议从串口换成系统调用时，工具接口一行不用改——v0.16 的 `tools.c` / `tools.h` / `confirm.c` / `builtin_tools.c` / `toolcmd.c` 和 v0.15.1 逐字节完全相同，新增的只是 `usermode.c` 里的一个调用点。
+
+### ring 3 调用工具的路径（v0.16）
+
+系统调用号 5（`tool`），寄存器约定：`ebx` = name、`ecx` = args、`edx` = out、`esi` = cap，返回值在 `eax`（工具结果码，0 = ok）：
 
 ```text
-人在命令行：tool <name> [args]  →  tools_invoke(name, args, "shell", out)
-宿主机 Agent：call{"name","args"} →  tools_invoke(name, args, "agent", out)
+用户程序：eax=5, int 0x80
+内核：user_ok() 校验四个指针（范围 + 逐页 USER 位）
+     → copy_user_str() 把 name / args 拷进内核缓冲
+     → tools_invoke(name, args, "user", out)
+     → 把 out 拷回用户指针（cap 截到 255 字节）
 ```
 
-两条路径共用 `decide()` 的权限判定、`confirm_ask()` 的确认框和同一本审计日志；区别只有 `caller` 字段。这也是后续阶段 A 的基础：协议从串口换成系统调用时，工具接口一行不用改。
+- **权限判定一模一样**：只读工具直接执行；破坏性工具要确认；系统级工具在默认模式被 `denied_by_policy` 拒绝，`devmode on` 之后才谈确认。用户程序不能靠系统调用绕过 `decide()`。
+- **确认框一模一样**：需要确认时还是 `confirm.c` 画那个黄字蓝框，**只认物理键盘的 `y` / `n`**——这条规则对 ring 3 同样成立，因为答案根本不经过用户程序：`tools_invoke()` 在内核里等键盘，用户程序停在 `int 0x80` 里，既看不到击键也改不了结果。弹框前清空键盘缓冲区、20 秒超时算拒绝，都照旧。
+- **审计一模一样**：同一条环形日志、同一个格式，`caller` 记成 `"user"`，和 `"shell"` / `"agent"` 一眼区分。
+- **输出有上限**：`cap` 大于 255 会被截到 255（内核侧输出缓冲 `TOOL_OUT_MAX` 是 512 字节）；返回的是 `enum tool_outcome`（0 = `TOOL_OK`），失败原因文字在 `out` 里。
+
+审计里三种调用方混在一起，格式示意（`toolcmd.c` 的打印格式）：
+
+```text
+  52.2s shell def get_uptime    readonly    ok
+  61.3s user def get_uptime    readonly    ok
+```
+
+v0.16 的实测覆盖：演示程序 `run` 调用的是只读工具 `get_uptime`，串口输出和测试断言里能看到 `tool get_uptime -> 0: ...`；"ring 3 调破坏性工具 → 弹确认框"和另外两条路径走同一段 `DEC_CONFIRM` 分支，但 v0.16 的 7 项用户态断言里**没有**单独测这一条。
 
 ## 已知限制
 
 | 项目 | 说明 |
 |---|---|
-| 串口发起调用 | v0.13 只有命令行能调工具，串口接收和协议是 v0.14 |
+| 用户态发起调用 | v0.16 起 ring 3 可以调；但演示程序只调只读工具，破坏性 / 系统级的确认框路径没有单独断言 |
 | 开发者模式的物理门槛 | 设计里的"重启 + 物理按键"还没做，目前只要在键盘上确认 |
 | 确认框会打断半行命令 | 行缓冲不丢，但屏幕上会被框隔开 |
-| 工具只能串行 | 内核单线程，一次只有一个调用在进行 |
+| 工具只能串行 | 内核单线程，一次只有一个调用在进行；没有调度器（v0.17），`run` 也是同步的 |
 | 审计只留最近 64 条 | 环形覆盖；`args` 只存前 24 字节 |
+
+## 来源
+
+- [v0.13 的 Release 说明](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/release-notes/v0.13.md)、[docs/agent-design.md](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/docs/agent-design.md)：工具层的定位、登记结构与权限表
+- [v0.13 测试记录](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.13-tools/TEST-RESULTS.md)：11 个首发工具、权限判定与确认框用例
+- [v0.16 测试记录](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/TEST-RESULTS.md)：系统调用表、7 项用户态断言
+- [versions/v0.16-usermode/tools.c](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/tools.c)、[tools.h](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/tools.h)、[builtin_tools.c](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/builtin_tools.c)、[confirm.c](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/confirm.c)、[usermode.c](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/usermode.c)：登记表、判定、确认框与 syscall 5
 
 ---
 
-**相关页面**：[工具层与权限](Tools-and-Permissions) · [版本历史](Version-History)
+**相关页面**：[用户态与系统调用](User-Mode-and-Syscalls) · [Agent 桥接协议](Agent-Bridge-Protocol) · [版本历史](Version-History)

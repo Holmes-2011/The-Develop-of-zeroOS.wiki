@@ -1,4 +1,4 @@
-**zeroOS（零度系统）** · 从零写的 32 位 x86 裸机系统 · 内核 **v0.15.1** · Apache-2.0
+**zeroOS（零度系统）** · 从零写的 32 位 x86 裸机系统 · 内核 **v0.16**（用户态）· Apache-2.0
 
 本 Wiki 与仓库文档同步维护：[README](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/README.md) · [版本档案](https://github.com/Holmes-2011/The-Develop-of-zeroOS/tree/main/versions) · [设计文档](https://github.com/Holmes-2011/The-Develop-of-zeroOS/tree/main/docs)
 

@@ -49,7 +49,7 @@ zeroOS → 宿主机   @{"type":"tool","name":"get_uptime","description":"time s
 zeroOS → 宿主机   @{"type":"tools_end"}
 ```
 
-- 上面是规格文档里的报文示例；当前 v0.15.1 的 `welcome` 里 `kernel` 字段是 `"v0.15.1"`，`tools` 的 `count` 由内核登记表决定（v0.15.1 为 13 个）。
+- 上面是规格文档里的报文示例；当前 v0.16 的 `welcome` 里 `kernel` 字段是 `"v0.16"`，`tools` 的 `count` 由内核登记表决定（v0.16 仍为 13 个）。
 - `version` 不一致：zeroOS 回 `@{"type":"error","error":"version_mismatch","want":1}` 并忽略后续消息，直到收到匹配的 `hello`。
 - 宿主机随时可以重发 `hello`（比如它重启了），zeroOS 重新发一遍清单；重新握手也会刷新 `devmode` 状态。
 - `level` 的取值和 `tools.c` 的 `tool_level_name()` 一致：`readonly` / `reversible` / `destructive` / `system`。
@@ -180,7 +180,7 @@ qemu-system-i386 -drive format=raw,file=build/os-image.bin -serial tcp:127.0.0.1
 规格文档第 9 节列的"内核侧需要新增的"在 v0.14 已经实现：`serial.c` 的串口接收、`kjson.c`、`bridge.c`；启动日志会打出：
 
 ```text
-zeroOS kernel v0.15.1: agent bridge listening on COM1 (protocol v1)
+zeroOS kernel v0.16: agent bridge listening on COM1 (protocol v1)
 ```
 
 `bridge_test.py` 扮演宿主机，通过 TCP 连 QEMU 的串口和 monitor，按协议走 **35 步**，覆盖：
@@ -202,6 +202,8 @@ v0.14 的 `test-boot.sh` 第二阶段会自动跑它，单独跑是 35/35。对�
 
 Agent 和直觉模型搬进 zeroOS 用户态后：`hello` / `call` / `verdict` 变成系统调用，`welcome` / `tool` / `result` / `event` 变成从内核读的消息，采样流变成读一个内核缓冲区。**消息的字段、权限判定、确认框、审计全部不变。**
 
+这条路的**前半段已经通车**：v0.16 做出了 ring 3 + `int 0x80` 六个系统调用，其中 syscall 5（`tool`）就是"消息换成系统调用"的现成实例——审计里 `caller = "user"`，和串口的 `caller = "agent"` 走同一个 `tools_invoke()`。还缺的前置是任务切换（v0.17），有了它 Agent 才能和命令行同时跑。详见 [用户态与系统调用](User-Mode-and-Syscalls)。
+
 ## 已知限制
 
 | 项目 | 说明 |
@@ -210,8 +212,9 @@ Agent 和直觉模型搬进 zeroOS 用户态后：`hello` / `call` / `verdict` �
 | 确认框期间不处理协议行 | 排队在 1024 字节缓冲区里，框结束后处理 |
 | `result.output` 不保证完整 | 先转义再按 512 字节截断补 `...` |
 | 只有内核侧实现 | 宿主机 Agent 程序不在本仓库；模型和推理引擎也还没有 |
+| 传输层还是串口 | Agent 侧仍走 COM1；v0.16 的 ring 3 已经能通过 syscall 5 调工具，但 Agent 还没搬进用户态 |
 | 真机未验证 | 所有结论来自 QEMU；串口的电气时序只有真机 + 示波器能验 |
 
 ---
 
-**相关页面**：[工具层与权限](Tools-and-Permissions) · [版本历史](Version-History)
+**相关页面**：[工具层与权限](Tools-and-Permissions) · [用户态与系统调用](User-Mode-and-Syscalls) · [版本历史](Version-History)

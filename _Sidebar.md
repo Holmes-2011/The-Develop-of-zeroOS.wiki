@@ -13,6 +13,7 @@
 - [启动流程](Boot-Flow)
 - [中断与异常](Interrupts-and-Exceptions)
 - [内存管理](Memory-Management)
+- [用户态与系统调用](User-Mode-and-Syscalls)
 - [屏幕与命令行](Shell-and-Console)
 - [浮点与性能](Float-and-Performance)
 - [磁盘驱动](Disk-Driver)

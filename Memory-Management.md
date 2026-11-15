@@ -1,6 +1,6 @@
 # 内存管理
 
-> 从 BIOS 给的 E820 地图到 4KB 物理页位图、两级分页、0xF0000000 的内核堆和 0xF8000000 的按需分页区：zeroOS 怎么把 32 位地址空间安排明白，以及 26 项 `memtest` 各查什么。
+> 从 BIOS 给的 E820 地图到 4KB 物理页位图、两级分页、v0.16 的用户地址空间（代码 4MB 起、栈 8MB 顶）、0xF0000000 的内核堆和 0xF8000000 的按需分页区：zeroOS 怎么把 32 位地址空间安排明白，以及 26 项 `memtest` 各查什么。
 
 ## 一、E820 → 物理页位图
 
@@ -30,12 +30,12 @@
 - **64 位数不用除法**：`start >> 12` 就是除以 4096。裸机内核没有 `__udivdi3`，64 位除法会被编译器变成对它的调用，所以一律用移位。
 - **一致性检查**：`pmm_check()` 重新数一遍位图里的空闲页，和 `free_pages` 计数器比，不一致返回 -1。工具层的 `pmm_check` 诊断工具用的就是它。
 
-## 二、地址空间布局（v0.15）
+## 二、地址空间布局（v0.15 起，v0.16 用上低 3GB）
 
-v0.15 之前内核是恒等映射（虚拟 = 物理），0 ~ 3GB 全被内核占了，用户态没地方放。高半内核把布局改成下面这样：
+v0.15 之前内核是恒等映射（虚拟 = 物理），0 ~ 3GB 全被内核占了，用户态没地方放。高半内核把布局改成下面这样；v0.16 起低 3GB 里真的放进了一个用户程序：
 
 ```text
-0x00000000 ~ 0xBFFFFFFF  用户态（现在空着；第 0 页永远不映射）
+0x00000000 ~ 0xBFFFFFFF  用户态（v0.16）：代码从 4MB 起，栈顶在 8MB；第 0 页永远不映射
 0xC0000000 ~ 0xEFFFFFFF  物理内存直接映射：虚拟 = 物理 + 0xC0000000，最多 768MB
                          内核本身在 0xC0100000（物理 1MB）
 0xF0000000 ~ 0xF7FFFFFF  内核堆（heap.h，最多 128MB）
@@ -53,7 +53,29 @@ v0.15 之前内核是恒等映射（虚拟 = 物理），0 ~ 3GB 全被内核占
 
 所有原本直接拿物理地址当指针用的地方——页表、按需分页清零、物理页自检、显存、E820 地图、位图——v0.15 起都改成经 `P2V()` 访问。
 
-## 三、分页
+## 三、用户地址空间（v0.16）
+
+用户态的两个边界写在 `usermode.h` 里，和内核的 768MB 窗口完全分开：
+
+```c
+#define USER_CODE_BASE 0x00400000U   /* 4MB：用户代码从这里开始 */
+#define USER_STACK_TOP 0x00800000U   /* 8MB：用户栈顶，栈从 8MB 往下长 */
+```
+
+一次只能跑一个程序（还没有调度器）。`usermode_run()` 拿到一段内嵌的裸二进制后：
+
+1. 代码页数 = `(len + 4095) / 4096`，栈固定一页 4KB，位置是 `USER_STACK_TOP - 4096`；
+2. 每页 `pmm_alloc_page()` 拿物理页，再用 `paging_map(va, pa, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)` 映射到 4MB 起的虚拟地址；任何一页失败就回收已经映射的那部分；
+3. 把 `userbin.asm` 嵌进内核只读区的程序字节复制到 4MB 起，`tss_set_esp0()` 设好系统调用栈，`user_enter()` 进 ring 3；
+4. 程序退出或被异常杀掉后，`unmap_pages()` 遍历代码段和栈段：`paging_translate()` 查出物理页 → `paging_unmap()`（页表空了连页表一起回收，v0.13.2 的行为）→ `pmm_free_page()`。两段走同一条回收路径，所以 `run` 跑完再 `memtest` 仍是 26/26。
+
+权限靠页表位，不靠约定：`PAGE_USER` 标在页目录项和页表项上，`get_table()` 对 `virt < KERNEL_VBASE` 的页目录项带 USER 位，具体哪一页给 ring 3 由页表项决定。内核页（0xC0000000 起）两项都没有 USER 位，所以用户程序读 `0xC0000000` 会触发 #PF（protection violation），被内核杀掉——这正是 `run fault` 演示的那一幕。`paging_user_mapped()` 就是给系统调用做这个判断用的。
+
+**用户指针校验**：系统调用里的地址来自不可信的用户程序，`user_ok(p, n)` 分两步查。先查范围：`p` 必须在 `[USER_CODE_BASE, USER_STACK_TOP)` 内，`p + n` 不能溢出、也不能超过 `USER_STACK_TOP`；再逐页查：从 `p & ~0xFFF` 到 `p + n`，每一页都要 `paging_user_mapped()` 为真。不合法就返回 0，系统调用回 -1——内核绝不替用户态去解引用一个它没有权限的地址。`write(0xC0000000, 4)` 因此被拒绝，而不是让内核自己去读内核内存。
+
+**系统调用栈**：从 ring 3 进内核时，CPU 按 TSS 的 `ss0:esp0` 换栈。`usermode.c` 里有一块 8KB 的静态 `syscall_stack`，每次进用户态前把栈顶写进 TSS。不能借主循环的栈，因为 `shell_run()` → `usermode_run()` → `user_enter()` 的栈帧还在下面活着。这块栈和 `entry.asm` 里 16KB 的内核栈是两回事，`stack.c` 的水位检测只看后者。
+
+## 四、分页
 
 x86 32 位分页是**两级页表**，每页 4KB：页目录 1024 项，每项管 4MB（指向一张页表）；页表 1024 项，每项管 4KB。虚拟地址的高 10 位查页目录、中间 10 位查页表、低 12 位是页内偏移。
 
@@ -70,13 +92,13 @@ __asm__ __volatile__("mov %0, %%cr3" : : "r"(page_directory_phys) : "memory");
 
 几个关键行为：
 
-- **低 3GB 一页都不映射**：虚拟 0 ~ 3GB 留给用户态，第 0 页永远不映射——空指针一解引用就缺页，能当场定位；用户态页表项是否给 ring 3 由 `PAGE_USER` 位决定（v0.16 起用）。
+- **低 3GB 只在用户页处映射**：虚拟 0 ~ 3GB 留给用户态，第 0 页永远不映射——空指针一解引用就缺页，能当场定位；v0.16 起 4MB（代码）和 8MB（栈顶）各有一小段映射给用户程序，页表项带 `PAGE_USER`，其余仍空着。内核页反过来不带 USER 位，用户态碰它就缺页。
 - **页表本身放在物理内存里**，通过 `P2V()` 访问；建表时 `get_table()` 从物理页分配器拿页、清零，页目录项按“虚拟地址是否低于 `KERNEL_VBASE`”决定带不带 USER 位。
 - **改映射必须 `invlpg`**：CPU 会缓存查过的页表结果（TLB），改了页表不让它忘掉这一页，后面的访问还是走旧映射。
 - **空页表要回收**（v0.13.2 修）：`paging_unmap()` 解除一个映射后检查页表是否全空，全空就连页表一起还给物理页分配器——以前空页表一直占着一页，堆收缩和按需分页释放之后账面总会少几页。
 - **建不动就停**：初始化中途物理页用完时当场报错停机，说清楚卡在哪个地址，不留“没映射的洞”到后面莫名其妙的地方缺页。
 
-## 四、内核堆：`kmalloc` / `kfree`
+## 五、内核堆：`kmalloc` / `kfree`
 
 堆在虚拟地址 **0xF0000000** 起，最多长到 `0xF8000000`（128MB）。它在虚拟地址上连续，背后的物理页可以东一块西一块——不够用时从物理页分配器要新页、用分页映射到堆尾。
 
@@ -104,7 +126,7 @@ struct block {
 
 堆的一致性检查 `heap_check()` 从头走一遍所有块，核对魔数、前后指针、块与块首尾相接、不越出已映射范围；返回 0 正常，负数表示哪一类问题（-1 块头在堆外、-2 魔数坏、-3 前指针不对、-4 数据区越界、-5 与下一块不相接、-6 最后一块没到堆尾、-7 链表成环）。
 
-## 五、按需分页区：0xF8000000
+## 六、按需分页区：0xF8000000
 
 虚拟地址 **0xF8000000 ~ 0xFC000000**（64MB）一开始什么都没映射。第一次访问其中某一页时 CPU 报缺页（#PF），内核不再停机，而是：
 
@@ -115,9 +137,9 @@ struct block {
 
 没内存时，内核记一条事件（`EV_DEMAND_OOM`）然后按真正的缺页停机。`demand_release()` 可以把整个区域的映射解除、物理页全部还回去。这是两件事的第一步：以后真正的按需分页（进程用多少才给多少），以及把缺页变成**可观测、可计数的信号**（感知层的 `demand_faults`）。其他地址的缺页照旧停机。
 
-## 六、`memtest`：26 项
+## 七、`memtest`：26 项
 
-`memtest` 命令依次跑物理页、分页、内核堆、栈、感知层 + 按需分页五组检查。v0.15.1 的串口输出是 `memtest: 26/26 passed`，明细如下（串口原文）：
+`memtest` 命令依次跑物理页、分页、内核堆、栈、感知层 + 按需分页五组检查。项数从 v0.15 起就是 26 项，v0.16 没有增减（用户态检查放在 `test-boot.sh` 的 7 项断言里，不在 `memtest` 内）。v0.16 的串口输出仍是 `memtest: 26/26 passed`，明细如下（串口原文）：
 
 | 组 | 检查项 |
 |---|---|
@@ -148,22 +170,22 @@ struct block {
 | | `demand_release()` 解除映射并还页 |
 | | 主循环忙时采样仍每 100 毫秒继续 |
 
-## 七、内存配置矩阵
+## 八、内存配置矩阵
 
 测试脚本用 `MEM=...` 换内存大小，各配置查的重点不同：
 
 | 内存 | 查什么 | 实测记录 |
 |---|---|---|
-| 2MB | 最低配置：位图、页表、堆初始页是否还够；内存紧张时的大申请失败路径 | v0.13.2 100/100；v0.14 136/136；v0.15 136/136；v0.15.1 139/139。v0.13.2 正是在 2MB 配置下实测出“堆扩张失败吞页”的缺陷 |
+| 2MB | 最低配置：位图、页表、堆初始页是否还够；内存紧张时的大申请失败路径 | v0.13.2 100/100；v0.14 136/136；v0.15 136/136；v0.15.1 139/139；v0.16 147/147。v0.13.2 正是在 2MB 配置下实测出“堆扩张失败吞页”的缺陷 |
 | 4MB | 小内存下 `bench` 要 6MB 缓冲区，应报“内存不足”并正常返回，而不是崩溃 | v0.9 的 31/31 矩阵里包含 4MB；`test-boot.sh` 在 `MEM<16` 时会检查 `bench: not enough memory` |
-| 32MB | 默认测试配置，全套命令 + 桥接协议 + 关机阶段 | v0.15.1：`-M pc` 143/143、`-M q35` 138/138 |
+| 32MB | 默认测试配置，全套命令 + 桥接协议 + 关机阶段 + 用户态阶段 | v0.15.1：`-M pc` 143/143、`-M q35` 138/138；v0.16：`-M pc` 151/151、`-M q35` 146/146（前者的增量含 7 项用户态断言） |
 | 128MB | 中等内存：E820 对账、页表数量、堆伸缩 | v0.9 的 4MB / 16MB / 128MB / 1GB / 4GB 矩阵；q35 128MB 也测 |
 | 1GB | 超过 768MB 直接映射窗口：应正确截断到 768MB | v0.15 实测可用页 196313（约 767MB），`mem` 显示截断后的可用页；v0.15.1 1GB 143/143 |
 | 4GB | 32 位用不到 4GB 以上；E820 里 4GB 以上的内存和 PCI 空洞要正确跳过 | v0.9：4GB 以上被正确跳过，3GB 以下识别 786111 页、769 张页表；q35 + 4GB 时 4GB 以下只放 2GB，内核正确识别 523974 页。v0.15 起改为“窗口 768MB 以内”对账；v0.15.1 q35 + 4GB 138/138 |
 
 为什么 4GB 配置要看“跳过”：32 位地址空间只有 4GB，物理地址可以大于 4GB，但内核用 `unsigned int` 表示页号、只映射 768MB 窗口，所以 E820 里超过窗口和 4GB 的部分必须裁掉，不能当成可用页算进位图。
 
-## 八、TSC 计时与堆归还末尾页（v0.10.1）
+## 九、TSC 计时与堆归还末尾页（v0.10.1）
 
 v0.10.1 是两个“账要算准”的修正：
 
@@ -172,32 +194,34 @@ v0.10.1 是两个“账要算准”的修正：
 
 这两个修正都不改变命令行行为，只影响数字准不准。
 
-## 九、栈哨兵与水位（v0.13.2）
+## 十、栈哨兵与水位（v0.13.2）
 
 内核栈在 `entry.asm` 里定义，16KB，位于 `.bss` 段。v0.13.2 之前栈溢出无法察觉——会悄悄写坏挨着栈的变量。现在的做法：
 
 - 开机时把整个栈填成固定图案 `0x5AC0FFEE`（`entry.asm` 里 `rep stosd`），栈底第一个字同时是哨兵；
 - `stack.c` 的 `stack_high_water()` 从栈底往上扫，图案从哪里开始被覆盖，就知道栈最多用过多少；`stack_overflowed()` 检查栈底哨兵是否还是原值；
 - `mem` 命令显示 16KB 栈的水位和是否溢出；工具层的 `stack_check` 工具输出 `high_water` 和 `free_min`；`inject_fault stack_use` 可以故意吃栈来验证检测有效；
-- `memtest` 里有两项检查：哨兵完好、水位合理。v0.15.1 串口输出记录：`stack: 16 KB at 0xC0113000, high-water 324 bytes`。
+- `memtest` 里有两项检查：哨兵完好、水位合理。v0.16 串口输出记录：`stack: 16 KB at 0xC0114000, high-water 316 bytes`。从 ring 3 进来的系统调用用的是 `usermode.c` 里另外那块 8KB 栈，不占这 16KB。
 
 v0.13.2 的对照实验里故意改写栈底哨兵，`stack_check` 正确报 `OVERFLOW`，`memtest` 对应两项失败——说明这套检测本身是有效的。
 
 ## 参考来源
 
 - 仓库 README（内存相关说明、命令表、版本记录）：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/README.md
-- 物理页分配：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/pmm.c
-- 分页：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/paging.c
-- 内核堆：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/heap.c
-- 按需分页：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/demand.c
-- 内存自检：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/memtest.c
-- 栈检测：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/stack.c
-- 串口原始输出（含 26 项明细）：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/serial-output.txt
+- 物理页分配：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/pmm.c
+- 分页与用户页查询：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/paging.c
+- 用户页映射与指针校验：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/usermode.c
+- 内核堆：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/heap.c
+- 按需分页：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/demand.c
+- 内存自检：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/memtest.c
+- 栈检测：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/stack.c
+- 串口原始输出（含 26 项明细）：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/serial-output.txt
 - v0.9 内存管理测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.9-memory/TEST-RESULTS.md
 - v0.13.2 全量复审与压力测试：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.13.2/TEST-RESULTS.md
 - v0.15 高半内核测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15-highhalf/TEST-RESULTS.md
 - v0.15.1 测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/TEST-RESULTS.md
+- v0.16 测试记录：https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/TEST-RESULTS.md
 
 ---
 
-**相关页面**：[架构总览](Architecture) · [启动流程](Boot-Flow) · [中断与异常](Interrupts-and-Exceptions)
+**相关页面**：[架构总览](Architecture) · [启动流程](Boot-Flow) · [中断与异常](Interrupts-and-Exceptions) · [用户态与系统调用](User-Mode-and-Syscalls)

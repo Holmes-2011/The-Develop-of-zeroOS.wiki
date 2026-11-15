@@ -1,8 +1,8 @@
 # 测试与验证
 
-> 测试环境、三条判据、对照实验文化、各版本测试规模与 v0.15.1 结果矩阵，以及怎样在本机复现一次。
+> 测试环境、三条判据、对照实验文化、各版本测试规模与 v0.16 结果矩阵，以及怎样在本机复现一次。
 
-zeroOS 的测试原则写得很直白：**不是靠审查相信代码是对的，是靠反复跑验证它是对的**（`test-boot.sh` 文件头）。这个项目把「可复现」看得很重：每个版本目录里都留一份 `TEST-RESULTS.md` 和原始串口日志，测试脚本自己也会先做对照实验。本页汇总测试环境、判据、规模与结果，并指出文档里几处对不上的地方。
+zeroOS 的测试原则写得很直白：**不是靠审查相信代码是对的，是靠反复跑验证它是对的**（`test-boot.sh` 文件头）。这个项目把「可复现」看得很重：每个版本目录里都留一份 `TEST-RESULTS.md` 和原始串口日志，测试脚本自己也会先做对照实验。本页汇总测试环境、判据、规模与结果，并说明哪些结论还没有测试证据。
 
 ## 1. 测试环境
 
@@ -73,25 +73,40 @@ zeroOS 的测试原则写得很直白：**不是靠审查相信代码是对的�
 | `v0.13.2/` | 全量复审 + 8 组压力测试 | pc 10/10（104 项）、q35 10/10 + 2MB~4GB + 8 组对照 + 模拟用户 10 轮 |
 | `v0.14-bridge/` | 串口桥接协议内核侧 | 协议 35/35；pc 140 / q35 135 项；486 / 2MB / 4GB；5 组对照 |
 | `v0.15-highhalf/` | 高半内核：0~3GB 留给用户态 | pc 140 / q35 135 项；486 / 2MB / 1GB / q35 4GB；模拟用户 10 轮；`memtest` 26/26 |
-| `v0.15.1/` | 新增 `shutdown`：ACPI 关机 | pc / q35 全绿（含 shutdown 阶段）；ACPI 真实断电 |
+| `v0.15.1/` | 新增 `shutdown`：ACPI 关机 | pc / q35 全绿（含 shutdown 阶段）；ACPI 真实断电（上一版快照） |
+| `v0.16-usermode/` | 用户态：ring 3 + `int 0x80` 系统调用 | pc 151 / q35 146 / 486 146 / 2MB 147；用户态 7 项断言；模拟用户 10 轮（**当前版本**） |
 
 （`experiments/` 不属于版本线，是图形模式画圆环的独立实验。）
 
-## 5. v0.15.1 的结果矩阵
+## 5. v0.16 的结果矩阵
 
-v0.15.1 的测试方法是：`make` 后跑 `./test-boot.sh`（键盘阶段 → 桥接协议 35 步 → 关机阶段）。矩阵**一次只跑一台 QEMU**，避免 100 毫秒采样和键盘时序被 CPU 争用干扰（v0.15 记录过这个坑）。
+v0.16 的测试方法是：`make` 后跑 `./test-boot.sh`（键盘 / 命令行阶段 → 桥接协议 35 步 → 关机阶段 → 用户态阶段，共四个阶段；后三个阶段各单独起一台 QEMU）。矩阵**一次只跑一台 QEMU**，避免 100 毫秒采样和键盘时序被 CPU 争用干扰（v0.15 记录过这个坑）。
 
 | 测试项 | 结果 |
 |---|---|
-| `-M pc` 32MB 全套 | **143/143**（140 项 + 3 项 shutdown） |
-| `-M q35` 32MB 全套 | **138/138** |
-| 486（无 SSE2） | **138/138**，`memtest` 26/26 |
-| 2MB 内存 | **139/139** |
-| 1GB 内存（截到 768MB 窗口） | **143/143** |
-| q35 + 4GB 内存 | **138/138** |
+| `-M pc` 32MB 全套 | **151/151**（143 项 + 7 项用户态 + 1 项 help） |
+| `-M q35` 32MB 全套 | **146/146** |
+| 486（无 SSE2） | **146/146**，`memtest` 26/26 |
+| 2MB 内存 | **147/147** |
 | 模拟用户 10 轮（`soak.sh`） | 0 异常、0 失败；`memtest` 10/10；空闲页回到初值 |
 
-### 关机阶段怎么判
+v0.16 的 `TEST-RESULTS.md` 没有单列 1GB 与 q35 + 4GB 两组结果（v0.15.1 曾测过 1GB / q35 4GB）；CI 矩阵仍会跑 q35 + 4GB 配置，但这一版没有把该组结果写进档案，引用时按「未记录」处理。
+
+### 用户态阶段的 7 项断言
+
+第四个阶段单独起一台 QEMU，敲 `run`、`run fault`、`memtest`，用串口日志逐条断言：
+
+| # | 断言 | 判据 |
+|---|---|---|
+| 1 | 程序打印 hello | `hello from ring 3` |
+| 2 | `uptime` 系统调用返回毫秒数 | `uptime: N ms` |
+| 3 | 内核地址被拒绝 | `guard: kernel address rejected` |
+| 4 | `tool` 系统调用返回 0 | `tool get_uptime -> 0:` |
+| 5 | 程序正常退出 | `[user] exit code 0` |
+| 6 | 缺页程序被杀、回到 shell | `about to touch kernel memory` 且 `program killed: Page Fault` |
+| 7 | 用户页全部回收 | 跑完 `memtest: 26/26 passed` |
+
+### 关机阶段怎么判（v0.15.1 起）
 
 ```
 ---- 关机（shutdown，-M pc）----
@@ -122,6 +137,7 @@ v0.15.1 的测试方法是：`make` 后跑 `./test-boot.sh`（键盘阶段 → �
 | 串口 `0x3F8` 的电气时序 | 功能正常，但波特率误差、FIFO 溢出只有真机 + 示波器能验 |
 | 真机 ACPI 关机 | 结论来自 QEMU 的 `pc` / `q35`；真机 FADT 里 S5 的 `SLP_TYP` 可能不是 5 |
 | 真机 AHCI 启动 | 结论来自 QEMU `q35`，没有在真实 AHCI 硬件上跑过 |
+| 真机用户态 / ring 3 | v0.16 的结论来自 QEMU（`pc` / `q35` / 486 / 2MB）；真机 TSS 与段权限行为未实测 |
 
 ## 8. 怎么复现
 
@@ -134,28 +150,28 @@ v0.15.1 的测试方法是：`make` 后跑 `./test-boot.sh`（键盘阶段 → �
 
 脚本的用途写在文件头：版本档案里的「测试结果」不该只是文字描述，应该有可复现的原始输出；它用版本目录里的源码 + 共享的 `boot.asm` / `entry.asm` / `link.ld` 重新构建，启动 QEMU，把串口输出存成该目录下的 `serial-output.txt`。设计上有两条讲究：源码可以在版本目录里，也可以在它的 `upstream/` 子目录里；**只编译该版本实际拥有的文件**，避免 v0.2 悄悄混进当前版本的 `isr.asm` / `idt.c` 编出「四不像」的镜像。
 
-> 重要限制（资料缺口）：脚本第 88 行只编 `kernel.c` / `idt.c` / `pic.c` 三个模块，第 105 行的内核上限也只留 40 个扇区（20 KB）。**它只适用于 v0.3～v0.5 这类小版本**；v0.15.1 有 30 多个模块、内核预留 128 KB，脚本无法直接复现。README 第 333 行「可以随时用 `./versions/build-and-test.sh <版本目录名>` 复现」与脚本实现不一致。本页没有实际运行该脚本，属未实测。
+适用范围已在文档里注明：脚本第 88 行只编 `kernel.c` / `idt.c` / `pic.c` 三个模块，第 105 行的内核上限也只留 40 个扇区（20 KB），所以**只适用于早期小版本**；README 与 [`versions/README.md`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/README.md) 的「版本档案怎么复现」都写明 v0.13 之后模块数到 30+、内核预留 128 KB，该脚本跑不了，要改用版本目录里的 `./test-boot.sh`。本页没有实际运行该脚本，属未实测。
 
 ### 8.2 `serial-output.txt` 的由来
 
-按 README 的说法，`serial-output.txt` 是用该版本**自己的源码**重新构建并启动后抓取的原始串口输出；v0.15.1 的 [`TEST-RESULTS.md`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/TEST-RESULTS.md) 进一步说明：`serial-output.txt` 是键盘阶段，`bridge-test.log` 是协议阶段。
+按 README 的说法，`serial-output.txt` 是用该版本**自己的源码**重新构建并启动后抓取的原始串口输出；v0.16 的 [`TEST-RESULTS.md`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/TEST-RESULTS.md) 进一步说明：`serial-output.txt` 是键盘阶段，`bridge-test.log` 是协议阶段。
 
-> 资料缺口：[`build-and-test.sh`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/build-and-test.sh) 会在 [`serial-output.txt`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.15.1/serial-output.txt) 顶部写入 `# 由 build-and-test.sh 生成` 等 5 行头（脚本第 122–130 行），但归档的 `versions/v0.15.1/serial-output.txt` 第一行就是启动日志，没有这个头；而且它写着 `ATA disks found: 2`，说明当时挂了测试盘——这是 `test-boot.sh` 的启动方式（`test-boot.sh` 自动挂测试盘），不是 `build-and-test.sh`（只挂启动盘）。仓库没有记录这份日志实际用哪条命令生成，**未实测**。
+> 口径说明：[`versions/v0.16-usermode/serial-output.txt`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/v0.16-usermode/serial-output.txt) 第一行就是启动日志，没有 `build-and-test.sh` 会写入的 5 行生成头（脚本第 122–130 行）；而且它写着 `ATA disks found: 2`，说明当时挂了测试盘——这是 `test-boot.sh` 的启动方式，不是 `build-and-test.sh`（只挂启动盘）。仓库没有记录这份日志实际用哪条命令生成，**未实测**。
 
 ### 8.3 `soak.sh`：模拟用户 10 轮
 
 ```bash
-cd versions/v0.15.1
+cd versions/v0.16-usermode
 make
 ./soak.sh          # 默认 pc；也可 ./soak.sh q35
 ```
 
-脚本定位是「过筛子」：不是功能测试，而是找崩溃 / 泄漏 / 账目不平。每轮约 18 秒、共约 3 分钟，每轮跑：查询类工具、自检、确认框（乱按、按 n、按 y）、开发者模式开关、故障注入、`memtest`、`get_memory`。结束后打印统计：异常数、FAIL 数、`memtest` 通过次数、一致性检查、确认框次数、审计条数、空闲页（应回到初值）。v0.15.1 的结果是 10 轮 0 异常 0 失败、`memtest` 10/10、空闲页回到初值。
+脚本定位是「过筛子」：不是功能测试，而是找崩溃 / 泄漏 / 账目不平。每轮约 18 秒、共约 3 分钟，每轮跑：查询类工具、自检、确认框（乱按、按 n、按 y）、开发者模式开关、故障注入、`memtest`、`get_memory`。结束后打印统计：异常数、FAIL 数、`memtest` 通过次数、一致性检查、确认框次数、审计条数、空闲页（应回到初值）。v0.16 的结果是 10 轮 **0 异常 0 失败**；`soak.sh` 结束时会打印 `memtest` 通过次数与空闲页，按「应回到初值」的判据查看输出。
 
-### 8.4 复现 v0.15.1 全套
+### 8.4 复现 v0.16 全套
 
 ```bash
-cd versions/v0.15.1
+cd versions/v0.16-usermode
 make
 ./test-boot.sh
 MACHINE=q35 ./test-boot.sh
@@ -163,37 +179,37 @@ MEM=128 ./test-boot.sh
 MACHINE=q35 MEM=4096 ./test-boot.sh
 CPU=486 ./test-boot.sh
 MEM=2 ./test-boot.sh          # 结果矩阵里的 2MB 配置
-MEM=1024 ./test-boot.sh       # 1GB，直接映射窗口截到 768MB
 ./soak.sh pc
 ```
 
-`MACHINE` / `MEM` / `CPU` 都是 `test-boot.sh` 支持的环境变量；`MEM=2` / `MEM=1024` 对应结果矩阵里的 2MB / 1GB 两行，脚本本身没有单独的预设。
+`MACHINE` / `MEM` / `CPU` 都是 `test-boot.sh` 支持的环境变量；`MEM=2` 对应结果矩阵里的 2MB 一行，脚本本身没有单独的预设。桥接、关机、用户态三个阶段默认开启；`BRIDGE=no` / `SHUTDOWN=no` / `USERMODE=no` 可以分别跳过。
 
 ## 9. CI 矩阵与本地矩阵的关系
 
-CI（`.github/workflows/build-test.yml`）跑的是 `test-boot.sh` 的 5 组配置：`pc`、`q35`、`MEM=128`、`MACHINE=q35 MEM=4096`、`CPU=486`。它是本地矩阵的**子集**：
+CI（[`build-test.yml`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/build-test.yml)）的 `VERSION_DIR` 是 `versions/v0.16-usermode`，跑的是 `test-boot.sh` 的 5 组配置：`pc`、`q35`、`MEM=128`、`MACHINE=q35 MEM=4096`、`CPU=486`。它是本地矩阵的**子集**：
 
 | 项目 | CI | 本地测试记录 |
 |---|---|---|
 | pc / q35 32MB | 有 | 有 |
 | 128MB | 有 | 有（v0.8 起） |
-| q35 + 4GB | 有 | 有 |
+| q35 + 4GB | 有 | v0.16 未写进 `TEST-RESULTS.md`（v0.15.1 测过） |
 | 486（无 SSE2） | 有 | 有 |
-| 2MB / 1GB | 无 | 有 |
+| 2MB | 无 | 有（v0.16 为 147/147） |
 | `soak.sh` 模拟用户 10 轮 | 无 | 有 |
+| 用户态阶段（`run` / `run fault`） | 有（`test-boot.sh` 第四阶段默认开） | 有 |
 | 重复启动 N 次 | 无 | 有（如 pc 10 次、q35 6 次） |
 
 CI 的作用是「每次推送都在干净环境里从零编译并真正启动一次」，让贡献者不需要作者本机工具链也能知道改动有没有弄坏内核；深度矩阵仍以本地记录为准。CI 上传的工件是 `boot-test.log`（`if: always()`），失败时也能拿到串口日志。
 
-## 10. 资料缺口小结
+## 10. 仍然存在的不一致与未实测项
 
-1. `build-and-test.sh` 只支持早期的三模块版本，无法复现 v0.15.1，与 README 的说法不一致；
-2. `serial-output.txt` 缺少脚本会写入的生成头，且挂了测试盘，实际生成命令仓库未记录；
-3. `versions/README.md` 第 5 行说「当前正在开发的版本在工程根目录（`../`）」，但仓库根目录只有 `README.md` 与 `LICENSE`，当前版本在 `versions/v0.15.1/`——两处说法不一致；
-4. CI 上的 QEMU / clang 版本未固定、未记录，本地与 CI 的环境差异没有测试数据。
+1. `serial-output.txt` 缺少 `build-and-test.sh` 会写入的生成头，且挂了测试盘，实际生成命令仓库未记录（见 8.2）；
+2. [`versions/README.md`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/README.md) 开头「当前版本在工程根目录」与后文不一致的问题已在 2026-11-15 修正（现在写「当前版本是 `v0.16-usermode/`」），不再列为遗留项；
+3. CI 上的 QEMU / clang 版本未固定、未记录，本地与 CI 的环境差异没有测试数据；
+4. v0.16 的 `TEST-RESULTS.md` 没有单列 1GB / q35 + 4GB 的结果，CI 仍会跑 q35 + 4GB 配置（见第 5 节）。
 
 以上都不影响已有测试结果的可信度，但会影响「照着文档复现」的体验。
 
 ---
 
-**相关页面**：[快速开始](Quick-Start) · [工具链与持续集成](Toolchain-and-CI)
+**相关页面**：[用户态与系统调用](User-Mode-and-Syscalls) · [快速开始](Quick-Start) · [工具链与持续集成](Toolchain-and-CI)

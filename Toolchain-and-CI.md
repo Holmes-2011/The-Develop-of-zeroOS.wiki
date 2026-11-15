@@ -2,7 +2,7 @@
 
 > 为什么在 macOS 上能编出 i386 的 ELF 内核、Linux 上只需装四个包，以及三条 GitHub Actions 工作流各自负责什么。
 
-zeroOS 的构建链不是教科书式的 `gcc -m32 + ld -m elf_i386`：宿主机是 macOS，默认编译器是 clang，而 Apple 的链接器做不出 ELF。仓库用一组等价替代（NASM、clang 交叉目标、Zig 的 LLD、Python 版 objcopy、UTM 内置 QEMU）把整条链补全，再用 GitHub Actions 做持续集成（continuous integration, CI）在干净的 Linux 上复跑一遍。本页解释这套安排，以及发新版时固定要改的那一行。
+zeroOS 的构建链不是教科书式的 `gcc -m32 + ld -m elf_i386`：宿主机是 macOS，默认编译器是 clang，而 Apple 的链接器做不出 ELF。仓库用一组等价替代（NASM、clang 交叉目标、Zig 的 LLD、Python 版 objcopy、UTM 内置 QEMU）把整条链补全，再用 GitHub Actions 做持续集成（continuous integration, CI）在干净的 Linux 上复跑一遍。本页解释这套安排，以及发新版时固定要改的那一行——当前版本是 v0.16，`VERSION_DIR` 指向 `versions/v0.16-usermode`。
 
 ## 1. 问题的起点：不是 gcc，也不是 GNU ld
 
@@ -29,11 +29,11 @@ README 给了一张「原来的做法（Linux）→ 这台 Mac 上的替代」�
 
 版本号来自 [`versions/README.md`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/versions/README.md) 的测试环境表：clang 21.0.0、NASM 3.02、Zig 0.16.0 的 LLD。QEMU 是 10.0.2（封装自 UTM.app 内置框架）。
 
-`elf_to_bin.py` 只是替换 `objcopy -O binary` 这一步，不是完整工具链：Makefile 里它带 `--mem-limit 0x400000`，把内核（含 `.bss`）限制在 4 MB 以内。这是项目给自己定的规矩——内核后面紧跟着物理内存位图和可分配内存，内核不该长到那么大（Makefile 第 194–198 行注释）。
+`elf_to_bin.py` 只是替换 `objcopy -O binary` 这一步，不是完整工具链：Makefile 里它带 `--mem-limit 0x400000`，把内核（含 `.bss`）限制在 4 MB 以内。这是项目给自己定的规矩——内核后面紧跟着物理内存位图和可分配内存，内核不该长到那么大（Makefile 第 211–215 行注释）。
 
 ## 3. Makefile 的探测与回退
 
-Makefile 顶部先判断工作区工具链在不在。因为路径 `~/Documents/Harness WorkSpace` 带空格，`make` 的 `wildcard` 处理不了，所以用 `shell` 调用 `[ -x ... ]` 来判断（第 24–29 行）：
+Makefile 顶部先判断工作区工具链在不在。因为路径 `~/Documents/Harness WorkSpace` 带空格，`make` 的 `wildcard` 处理不了，所以用 `shell` 调用 `[ -x ... ]` 来判断（第 28–29 行）：
 
 ```make
 CDEV       := $(HOME)/Documents/Harness\ WorkSpace/c-dev-apps
@@ -53,16 +53,16 @@ HAVE_CDEV  := $(shell [ -x "$(HOME)/Documents/Harness WorkSpace/c-dev-apps/toolc
 | `CFLAGS_CORE` | `-march=i486`、`-mno-sse -mno-sse2 -mno-avx`、`-mno-80387` | 核心代码与所有中断处理程序不碰浮点 / XMM；`-march=i486` 避免生成 486 上非法的 `cmov`（v0.10 用 QEMU `-cpu 486` 实测发现） |
 | `CFLAGS_SIMD` | `-march=pentium4`、`-msse -msse2`、`-mstackrealign` | 数学与推理代码在检测到 SSE2 后才运行 |
 
-链接完成后还会用 `objdump` 扫一遍：核心目标文件里出现任何 `%xmm` / `%mm` / `%st` 指令就报错，出现 `cmov` 也报错，整个内核里出现 `%ymm` 同样报错（Makefile 第 183–191 行）。没有 `objdump` 时这一步会跳过并打印提示。
+链接完成后还会用 `objdump` 扫一遍：核心目标文件里出现任何 `%xmm` / `%mm` / `%st` 指令就报错，出现 `cmov` 也报错，整个内核里出现 `%ymm` 同样报错（Makefile 第 201–205 行）。没有 `objdump` 时这一步会跳过并打印提示。
 
-产物流水线（Makefile 各 target）：
+产物流水线（Makefile 各 target，v0.16）：
 
 ```text
 boot.asm ──nasm──▶ build/boot.bin（校验正好 512 字节）
-*.c / *.asm ──clang / nasm──▶ build/*.o（核心与 SIMD 分开）
+*.c / *.asm / *.bin ──clang / nasm──▶ build/*.o（核心与 SIMD 分开；两个 ring 3 用户程序用 incbin 嵌进内核）
 *.o ──zig ld.lld -T link.ld──▶ build/kernel.elf（虚拟地址 0xC0100000）
-kernel.elf ──elf_to_bin.py──▶ kernel.bin（补到 KERNEL_SECTORS=256 个扇区 = 128 KB）
-boot.bin + kernel.bin ──补零到 524288──▶ build/os-image.bin（512 KB）
+kernel.elf ──elf_to_bin.py──▶ kernel.bin（v0.16 真实代码 71,340 字节，补齐到 KERNEL_SECTORS=256 个扇区 = 128 KB）
+boot.bin + kernel.bin ──补零到 524288──▶ build/os-image.bin（131,584 字节 → 512 KB）
 ```
 
 补零到 512 KB 不是为了好看：这是为了兼容 AHCI/SATA 控制器，详见 [兼容性与故障排查](Compatibility-and-Troubleshooting)。
@@ -75,13 +75,13 @@ README 给出的 Linux 依赖只有一行：
 sudo apt-get install nasm clang lld qemu-system-x86
 ```
 
-这正是 CI 里用的安装命令（[`build-test.yml`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/build-test.yml) 第 22–25 行）。装好后直接 `make` 即可；`make run` 在没有 `c-dev-apps` 时回退为：
+这正是 CI 里用的安装命令（[`build-test.yml`](https://github.com/Holmes-2011/The-Develop-of-zeroOS/blob/main/.github/workflows/build-test.yml) 第 24–25 行）。装好后直接 `make` 即可；`make run` 在没有 `c-dev-apps` 时回退为：
 
 ```bash
 qemu-system-i386 -drive format=raw,file="build/os-image.bin" -serial stdio
 ```
 
-> 资料缺口：`elf_to_bin.py` 要靠 `python3` 运行（Makefile 第 198 行），但 README 的安装命令没有列出 `python3`；按仓库记录推断 Ubuntu 默认自带，但仓库未明确写。另外 `test-boot.sh` 在 Linux 上优先用 PATH 里的 `qemu-system-i386`，找不到才用 macOS 的 UTM 启动器（脚本第 50–62 行）。
+> 依赖提示：`elf_to_bin.py` 要靠 `python3` 运行（Makefile 第 215 行），但 README 的安装命令没有列出 `python3`；按仓库记录推断 Ubuntu 默认自带，但仓库未明确写。另外 `test-boot.sh` 在 Linux 上优先用 PATH 里的 `qemu-system-i386`，找不到才用 macOS 的 UTM 启动器（脚本第 50–62 行）。
 
 ## 5. 三条工作流
 
@@ -99,7 +99,7 @@ qemu-system-i386 -drive format=raw,file="build/os-image.bin" -serial stdio
 
 | 步骤 | 配置 | 测的点 |
 |---|---|---|
-| 1 | `./test-boot.sh` | 默认 `-M pc`、32 MB 全套 |
+| 1 | `./test-boot.sh` | 默认 `-M pc`、32 MB 全套（含桥接、shutdown、用户态阶段） |
 | 2 | `MACHINE=q35 ./test-boot.sh` | AHCI 机型、没有老式 IDE 端口 |
 | 3 | `MEM=128 ./test-boot.sh` | 128 MB 内存，核对 `mem` 命令 |
 | 4 | `MACHINE=q35 MEM=4096 ./test-boot.sh` | 4 GB 内存 + q35，4 GB 以上的内存要被正确跳过 |
@@ -107,7 +107,7 @@ qemu-system-i386 -drive format=raw,file="build/os-image.bin" -serial stdio
 
 最后一步（`if: always()`）把 `VERSION_DIR` 下的 `boot-test.log` 上传为 `boot-test-log` 工件，测试失败也能拿到串口日志。
 
-**发新版时要改的只有一行**：`env.VERSION_DIR`（第 13 行，当前 `versions/v0.15.1`，注释原文是「当前版本；发新版时改这一行」）。
+**发新版时要改的只有一行**：`env.VERSION_DIR`（第 13 行，当前是 `versions/v0.16-usermode`，注释原文是「当前版本；发新版时改这一行」）。
 
 ### `release.yml`：由标签创建 Release
 
@@ -133,20 +133,21 @@ qemu-system-i386 -drive format=raw,file="build/os-image.bin" -serial stdio
 
 ## 6. 发新版的固定动作
 
-把散在各文件里的约定串起来，一个新版本要动这些地方：
+把散在各文件里的约定串起来，一个新版本要动这些地方（v0.16 全部已同步）：
 
-1. 在 `versions/` 下建新版本目录，放入该版源码与 `TEST-RESULTS.md`；`serial-output.txt` / 串口日志一并归档（`versions/README.md` 的目录约定）。
+1. 在 `versions/` 下建新版本目录，放入该版源码与 `TEST-RESULTS.md`；`serial-output.txt` / `bridge-test.log` 一并归档（`versions/README.md` 的「目录约定」与「版本档案怎么复现」）。
 2. 在 `release-notes/` 下放 `<标签名>.md`，第一行写成 `# vX.Y.Z — 一句话说明`；这行会被当作 Release 标题。
-3. 改 `.github/workflows/build-test.yml` 的 `VERSION_DIR` 一行。
-4. 推 `vX.Y.Z` 标签，`release.yml` 自动创建 Release。
-5. 如果历史标签漏了 Release，手动触发 `backfill-releases.yml` 补齐。
+3. 改 `.github/workflows/build-test.yml` 的 `VERSION_DIR` 一行（v0.16 是 `versions/v0.16-usermode`）。
+4. 改 README：顶部的「当前版本」、编译命令里的 `cd zeroOS/versions/...`、目录结构树里的「← 当前版本」标记，以及「版本记录」一节新增一条。
+5. 改 `versions/README.md`：版本总表加一行（把上一版改成「上一版快照」）、「当前版本」与目录约定同步。
+6. 推 `vX.Y.Z` 标签，`release.yml` 自动创建 Release；如果历史标签漏了 Release，手动触发 `backfill-releases.yml` 补齐。
 
 ## 7. 在本地复现 CI 的五组配置
 
 CI 跑的就是 `test-boot.sh`，本地同样可以复现（先 `make`）：
 
 ```bash
-cd versions/v0.15.1
+cd versions/v0.16-usermode
 make
 ./test-boot.sh                      # pc / 32MB
 MACHINE=q35 ./test-boot.sh          # q35 / 32MB
@@ -155,9 +156,9 @@ MACHINE=q35 MEM=4096 ./test-boot.sh # q35 / 4GB
 CPU=486 ./test-boot.sh              # 486 / 无 SSE2
 ```
 
-CI 矩阵是本地矩阵的子集：本地记录里还跑过 2 MB、1 GB、`soak.sh` 模拟用户 10 轮等，CI 没有这些（见 [测试与验证](Testing-and-Verification) 的规模总表）。
+CI 矩阵是本地矩阵的子集：本地记录里还跑过 2 MB（v0.16 为 147/147）、1 GB（v0.15.1）与 `soak.sh` 模拟用户 10 轮等，CI 没有这些（见 [测试与验证](Testing-and-Verification) 的规模总表）。
 
-## 8. 已知限制与资料缺口
+## 8. 已知限制与未记录项
 
 | 项目 | 状态 |
 |---|---|
@@ -169,4 +170,4 @@ CI 矩阵是本地矩阵的子集：本地记录里还跑过 2 MB、1 GB、`soak
 
 ---
 
-**相关页面**：[快速开始](Quick-Start) · [测试与验证](Testing-and-Verification)
+**相关页面**：[快速开始](Quick-Start) · [测试与验证](Testing-and-Verification) · [版本历史](Version-History)
